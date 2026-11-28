@@ -28,13 +28,10 @@ int read_mem_info(CpuData *info)
         return -1;
     }
 
-    char line[256];
-    memset(info, 0, sizeof(CpuData));
-
-    while (fgets(line, sizeof(line), fp) != NULL)
+    if (fscanf(fp, "%lf %lf %lf", &info->load1, &info->load5, &info->load15) != 3)
     {
-        if (sscanf(line, "%le %le %le", &info->load1, &info->load5, &info->load15) == 1)
-            continue;
+        fclose(fp);
+        return -1;
     }
 
     fclose(fp);
@@ -54,7 +51,7 @@ int main(void)
         return 1;
     }
 
-    mqd_t mq = mq_open(CPU_SENSOR_NAME, O_WRONLY);
+    mqd_t mq = mq_open(CPU_QUEUE_NAME, O_WRONLY);
 
     if (mq == (mqd_t)-1)
     {
@@ -67,14 +64,15 @@ int main(void)
 
     while (!stop_requested)
     {
-        if (info.load1 > 1.5)
-            priority = 10;
-        else
-            priority = 1;
-
         if (read_mem_info(&info) == 0)
         {
-            if (mq_send(mq, (const char *)&info, sizeof(info), priority) == -1)
+            if (info.load1 > 1.5)
+                priority = 10;
+            else
+                priority = 1;
+
+            if (mq_send(mq, (const char *)&info,
+                        sizeof(info), priority) == -1)
             {
                 if (errno == EINTR && stop_requested)
                     break;

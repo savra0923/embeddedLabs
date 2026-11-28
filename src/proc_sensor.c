@@ -96,7 +96,5 @@ int main(void)
     if (mq_close(mq) == -1)
         perror("mq_close");
     
-
-    
     return 0;
 }

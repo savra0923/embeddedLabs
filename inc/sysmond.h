@@ -1,9 +1,7 @@
 #ifndef SYSMOND_H
 #define SYSMOND_H
 
-#include <sys/types.h>
 #include <stdbool.h>
-#include <sysmon_ipc.h>
 
 #define SYSMOND_NAME "sysmond"
 
@@ -17,17 +15,10 @@ typedef enum {
 typedef struct {
     const char *name;
     pid_t pid;
-    int read_fd;
     unsigned int restart_count;
     bool active;
 } SensorLifecycle;
 
 void signal_handler(int signum);
-int print_system_info(MemData *mem_info, CpuData *cpu_info, ProcData *proc_info);
-pid_t spawn_sensor(const char *path, const char *fifo_path, int *fd);
-void anonymous_pipe(int fd);
-void *reader_thread(void *arg);
-void reap_child(pid_t pid);
-void cleanup(pthread_t threads[], SharedData *shared);
 
 #endif
