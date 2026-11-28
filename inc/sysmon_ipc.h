@@ -1,14 +1,11 @@
 #ifndef SYSMON_IPC_H
 #define SYSMON_IPC_H
 
-#define CPU_FIFO_PATH  "/tmp/sysmon_cpu.fifo"
-#define PROC_FIFO_PATH "/tmp/sysmon_proc.fifo"
-#define INTERVAL 5
-#define SENSOR_MEM  0
-#define SENSOR_CPU  1
-#define SENSOR_PROC 2
+#define MEM_QUEUE_NAME  "/sysmon_mem_mq"
+#define CPU_QUEUE_NAME  "/sysmon_cpu_mq"
+#define PROC_QUEUE_NAME "/sysmon_proc_mq"
 
-#include <pthread.h>
+#define MAX_MESSAGES 10
 
 typedef struct {
     long mem_total;
@@ -27,29 +24,5 @@ typedef struct {
 typedef struct {
     int total_procs;
 } ProcData;
-
-typedef struct
-{
-    MemData mem;
-    CpuData cpu;
-    ProcData proc;
-
-    int mem_valid;
-    int cpu_valid;
-    int proc_valid;
-
-    pthread_mutex_t mutex;
-} SharedData;
-
-typedef struct
-{
-    int fd;
-    int sensor_type;
-    SharedData *shared;
-} ThreadArgs;
-
-#define SENSOR_MEM  0
-#define SENSOR_CPU  1
-#define SENSOR_PROC 2
 
 #endif /* SYSMON_IPC_H */
