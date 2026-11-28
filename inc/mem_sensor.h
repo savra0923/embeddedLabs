@@ -1,7 +1,7 @@
 #ifndef MEM_SENSOR_H
 #define MEM_SENSOR_H
 
-#define MEM_SENSOR_NAME "/sysmon_mem_mq"
+#define MEM_SENSOR_NAME "mem_sensor"
 #define PROC_MEMINFO "/proc/meminfo"
 #define MEM_INTERVAL 1
 

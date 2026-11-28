@@ -4,8 +4,21 @@
 #include <unistd.h>
 #include <stddef.h>
 #include <fcntl.h>
+#include <string.h>
+#include <errno.h>
+#include <signal.h>
+#include <mqueue.h>
 #include <sysmon_ipc.h>
 #include "proc_sensor.h"
+
+
+static volatile sig_atomic_t stop_requested = 0;
+
+static void handle_sigterm(int signum)
+{
+    (void)signum;
+    stop_requested = 1;
+}
 
 int read_pid_count(void) 
 {
@@ -43,27 +56,47 @@ int read_pid_count(void)
 
 int main(void)
 {
-    int fd = open(PROC_FIFO_PATH, O_WRONLY);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_sigterm;
+    sigemptyset(&sa.sa_mask);
 
-    if (fd == -1)
+    if (sigaction(SIGTERM, &sa, NULL) == -1)
     {
-        perror("open PROC FIFO");
+        perror("sigaction");
+        return 1;
     }
 
-    while (1)
+    mqd_t mq = mq_open(PROC_QUEUE_NAME, O_WRONLY);
+
+    if (mq == (mqd_t)-1)
     {
-        ProcData data;
+        perror("mq_open");
+        return 1;
+    }
 
-        data.total_procs = read_pid_count();
+    ProcData info;
 
-        if (write(fd, &data, sizeof(data)) != sizeof(data))
+    while (!stop_requested)
+    {
+        info.total_procs = read_pid_count();
+
+        
+        if (mq_send(mq, (const char *)&info, sizeof(info), 1) == -1)
         {
-            perror("write PROC FIFO");
-            break;
+            if (errno == EINTR && stop_requested)
+                break;
+
+            perror("mq_send");
         }
 
-        sleep(INTERVAL+10);
+        sleep(PROC_INTERVAL);
     }
+
+    if (mq_close(mq) == -1)
+        perror("mq_close");
     
-	return 0;
+
+    
+    return 0;
 }

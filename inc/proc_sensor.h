@@ -10,8 +10,8 @@ extern "C" {
  */
 
 #define PROC_SENSOR_NAME "proc_sensor"
-
-#define PROC_INFO    "/proc"
+#define PROC_INFO "/proc"
+#define PROC_INTERVAL 1
 
 int read_pid_count(void);
 #ifdef __cplusplus
