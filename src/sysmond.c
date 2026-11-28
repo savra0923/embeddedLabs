@@ -15,32 +15,32 @@
 #include "proc_sensor.h"
 #include "sysmond.h"
 
-static volatile sig_atomic_t stop_requested = 0;
-static SensorLifecycle sensors[LIFE_COUNT] = {
-    [LIFE_MEM] = {
-        .name = "mem_sensor",
-        .pid = -1,
-        .read_fd = -1,
-        .restart_count = 0,
-        .active = false
-    },
-    [LIFE_CPU] = {
-        .name = "cpu_sensor",
-        .pid = -1,
-        .read_fd = -1,
-        .restart_count = 0,
-        .active = false
-    },
-    [LIFE_PROC] = {
-        .name = "proc_sensor",
-        .pid = -1,
-        .read_fd = -1,
-        .restart_count = 0,
-        .active = false
-    }
-};
-static volatile sig_atomic_t sensor_eof[LIFE_COUNT] = {0};
+typedef struct {
+    SensorLifecycleType type;
+    SharedData *shared;
+    ThreadArgs reader_args;
+} RestartArgs;
 static RestartArgs restart_args[LIFE_COUNT];
+static volatile sig_atomic_t stop_requested = 0;
+static volatile sig_atomic_t sensor_eof[LIFE_COUNT] = {0};
+static SensorLifecycle sensors[LIFE_COUNT] = {
+    [LIFE_MEM]  = {.name = "mem_sensor",  .pid = -1, .read_fd = -1},
+    [LIFE_CPU]  = {.name = "cpu_sensor",  .pid = -1, .read_fd = -1},
+    [LIFE_PROC] = {.name = "proc_sensor", .pid = -1, .read_fd = -1}
+};
+
+/* Private function declarations */
+static int set_cloexec(int fd);
+static int read_full(int fd, void *buffer, size_t size);
+static void sensor_started(SensorLifecycleType type, pid_t pid, int read_fd);
+static void sensor_stopped(SensorLifecycleType type);
+static void check_sensor_termination(SharedData *shared, pthread_t threads[]);
+static void *restart_reader_thread(void *arg);
+static int install_signal_handlers(void);
+static int start_sensors(void);
+static int start_reader_threads(SharedData *shared, ThreadArgs args[], pthread_t threads[]);
+static void print_latest_data(SharedData *shared);
+static void monitor_loop(SharedData *shared, pthread_t threads[]);
 
 void signal_handler(int signum)
 {
@@ -58,14 +58,155 @@ static int set_cloexec(int fd)
     return fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
 }
 
+static int install_signal_handlers(void)
+{
+    struct sigaction sa = {0};
+
+    memset(&sa, 0, sizeof(sa));
+
+    sa.sa_handler = signal_handler;
+    sigemptyset(&sa.sa_mask);
+
+    if (sigaction(SIGINT, &sa, NULL) == -1) {
+        perror("sigaction SIGINT");
+        return -1;
+    }
+
+    if (sigaction(SIGTERM, &sa, NULL) == -1) {
+        perror("sigaction SIGTERM");
+        return -1;
+    }
+
+    return 0;
+}
+
+static int start_sensors(void)
+{
+    int fds[2];
+    int cpu_fd;
+    int proc_fd;
+
+    /* Start memory sensor using an anonymous pipe. */
+    if (pipe(fds) == -1) {
+        perror("pipe");
+        return -1;
+    }
+
+    if (set_cloexec(fds[0]) == -1) {
+        perror("fcntl FD_CLOEXEC");
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+
+    pid_t mem_pid = fork();
+
+    if (mem_pid == -1) {
+        perror("fork");
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+
+    if (mem_pid == 0) {
+        close(fds[0]);
+        anonymous_pipe(fds[1]);
+        _exit(EXIT_FAILURE);
+    }
+
+    close(fds[1]);
+    sensor_started(LIFE_MEM, mem_pid, fds[0]);
+
+    /* Start CPU sensor. */
+    pid_t cpu_pid = spawn_sensor(
+        "./bin/cpu_sensor", CPU_FIFO_PATH, &cpu_fd);
+
+    if (cpu_pid == -1)
+        return -1;
+
+    sensor_started(LIFE_CPU, cpu_pid, cpu_fd);
+
+    /* Start process sensor. */
+    pid_t proc_pid = spawn_sensor(
+        "./bin/proc_sensor", PROC_FIFO_PATH, &proc_fd);
+
+    if (proc_pid == -1)
+        return -1;
+
+    sensor_started(LIFE_PROC, proc_pid, proc_fd);
+
+    return 0;
+}
+
+static int start_reader_threads(SharedData *shared, ThreadArgs args[], pthread_t threads[])
+{
+    args[LIFE_MEM] = (ThreadArgs) {
+        sensors[LIFE_MEM].read_fd, SENSOR_MEM, shared
+    };
+
+    args[LIFE_CPU] = (ThreadArgs) {
+        sensors[LIFE_CPU].read_fd, SENSOR_CPU, shared
+    };
+
+    args[LIFE_PROC] = (ThreadArgs) {
+        sensors[LIFE_PROC].read_fd, SENSOR_PROC, shared
+    };
+
+    for (int i = 0; i < LIFE_COUNT; i++) 
+    {
+        int ret = pthread_create(&threads[i], NULL, reader_thread, &args[i]);
+
+        if (ret != 0) 
+        {
+            fprintf(stderr, "pthread_create: %s\n", strerror(ret));
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+static void print_latest_data(SharedData *shared)
+{
+    MemData mem;
+    CpuData cpu;
+    ProcData proc;
+    int ready = 0;
+
+    pthread_mutex_lock(&shared->mutex);
+
+    if (shared->mem_valid && shared->cpu_valid && shared->proc_valid) 
+    {
+
+        mem = shared->mem;
+        cpu = shared->cpu;
+        proc = shared->proc;
+        ready = 1;
+    }
+
+    pthread_mutex_unlock(&shared->mutex);
+
+    if (ready)
+        print_system_info(&mem, &cpu, &proc);
+}
+
+static void monitor_loop(SharedData *shared, pthread_t threads[])
+{
+    while (!stop_requested) {
+        check_sensor_termination(shared, threads);
+        print_latest_data(shared);
+        sleep(1);
+    }
+}
+
 int print_system_info(MemData *mem_info, CpuData *cpu_info, ProcData *proc_info)
 {
     fprintf(stdout, "\nSystem Information:\n");
-    fprintf(stdout, "MemTotal:     %lu kB\n", mem_info->mem_total);
-    fprintf(stdout, "MemFree:      %lu kB\n", mem_info->mem_free);
-    fprintf(stdout, "MemAvailable: %lu kB\n", mem_info->mem_avail);
-    fprintf(stdout, "SwapTotal:    %lu kB\n", mem_info->swap_total);
-    fprintf(stdout, "SwapFree:     %lu kB\n", mem_info->swap_free);
+    fprintf(stdout, "MemTotal:     %ld kB\n", mem_info->mem_total);
+    fprintf(stdout, "MemFree:      %ld kB\n", mem_info->mem_free);
+    fprintf(stdout, "MemAvailable: %ld kB\n", mem_info->mem_avail);
+    fprintf(stdout, "SwapTotal:    %ld kB\n", mem_info->swap_total);
+    fprintf(stdout, "SwapFree:     %ld kB\n", mem_info->swap_free);
     fprintf(stdout, "1 min:  %.2f\n", cpu_info->load1);
     fprintf(stdout, "5 min:  %.2f\n", cpu_info->load5);
     fprintf(stdout, "15 min: %.2f\n", cpu_info->load15); 
@@ -162,8 +303,14 @@ static int read_full(int fd, void *buffer, size_t size)
 
 static void check_sensor_termination(SharedData *shared, pthread_t threads[])
 {
+    if (stop_requested)
+        return;
+
     for (int i = 0; i < LIFE_COUNT; i++)
     {
+        if (stop_requested)
+            return;
+
         pthread_mutex_lock(&shared->mutex);
         int eof_detected = sensor_eof[i];
         pthread_mutex_unlock(&shared->mutex);
@@ -201,6 +348,9 @@ static void check_sensor_termination(SharedData *shared, pthread_t threads[])
 
         restart_args[i].type = (SensorLifecycleType)i;
         restart_args[i].shared = shared;
+
+        if (stop_requested)
+            return;
 
         int ret = pthread_create(&threads[i], NULL, restart_reader_thread, &restart_args[i]);
 
@@ -319,21 +469,38 @@ void cleanup(pthread_t threads[], SharedData *shared)
 {
     printf("\nShutting down sysmon...\n");
 
-    for (int i = 0; i < LIFE_COUNT; i++) {
+    /* Prevent any further recovery attempts. */
+    stop_requested = 1;
+
+    /* Terminate all active sensor processes. */
+    for (int i = 0; i < LIFE_COUNT; i++)
+    {
         if (sensors[i].active && sensors[i].pid > 0)
-            kill(sensors[i].pid, SIGTERM);
+        {
+            printf("Stopping %s (PID=%d)\n", sensors[i].name, sensors[i].pid);
+
+            if (kill(sensors[i].pid, SIGTERM) == -1 && errno != ESRCH)
+            {
+                perror("kill");
+            }
+        }
     }
 
-    for (int i = 0; i < LIFE_COUNT; i++) {
-        if (sensors[i].active && sensors[i].pid > 0) {
+    /* Reap all active sensor processes. */
+    for (int i = 0; i < LIFE_COUNT; i++)
+    {
+        if (sensors[i].active && sensors[i].pid > 0)
+        {
             reap_child(sensors[i].pid);
             sensor_stopped((SensorLifecycleType)i);
         }
     }
 
+    /* Wait for all reader/restart threads to finish. */
     for (int i = 0; i < LIFE_COUNT; i++)
         pthread_join(threads[i], NULL);
 
+    /* Remove the named FIFOs. */
     unlink(CPU_FIFO_PATH);
     unlink(PROC_FIFO_PATH);
 
@@ -496,135 +663,42 @@ static void *restart_reader_thread(void *arg)
 
 int main(void)
 {
-    int fds[2];
-
-    if (pipe(fds) == -1) {
-        perror("pipe");
-        return 1;
-    }
-
-    if (set_cloexec(fds[0]) == -1)
-    {
-        perror("fcntl FD_CLOEXEC");
-        return 1;
-    }
-
-    pid_t mem_pid = fork();
-
-    if (mem_pid == -1) {
-        perror("fork");
-        close(fds[0]);
-        close(fds[1]);
-        return 1;
-    }
-
-    if (mem_pid == 0) {
-        close(fds[0]);
-        anonymous_pipe(fds[1]);
-        _exit(EXIT_FAILURE);
-    }
-
-    /* Parent */
-    close(fds[1]);
-
-    int cpu_fd;
-    pid_t cpu_pid = spawn_sensor(
-        "./bin/cpu_sensor", CPU_FIFO_PATH, &cpu_fd);
-
-    if (cpu_pid == -1) {
-        /* Startup failure handling will be improved in the next step. */
-        return 1;
-    }
-
-    int proc_fd;
-    pid_t proc_pid = spawn_sensor(
-        "./bin/proc_sensor", PROC_FIFO_PATH, &proc_fd);
-
-    if (proc_pid == -1) {
-        return 1;
-    }
-
-    sensor_started(LIFE_MEM, mem_pid, fds[0]);
-    sensor_started(LIFE_CPU, cpu_pid, cpu_fd);
-    sensor_started(LIFE_PROC, proc_pid, proc_fd);
-
-    /* Initialize shared data */
     SharedData shared = {0};
-
-    pthread_mutex_init(&shared.mutex, NULL);
-
-    /* Prepare thread arguments */
-    ThreadArgs args[LIFE_COUNT] = {
-        {sensors[LIFE_MEM].read_fd, SENSOR_MEM, &shared},
-        {sensors[LIFE_CPU].read_fd, SENSOR_CPU, &shared},
-        {sensors[LIFE_PROC].read_fd, SENSOR_PROC, &shared}
-    };
-
-    struct sigaction sa;
-
-    memset(&sa, 0, sizeof(sa));
-
-    sa.sa_handler = signal_handler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-
-    if (sigaction(SIGINT, &sa, NULL) == -1)
-    {
-        perror("sigaction SIGINT");
-        return 1;
-    }
-
-    if (sigaction(SIGTERM, &sa, NULL) == -1)
-    {
-        perror("sigaction SIGTERM");
-        return 1;
-    }
-
+    ThreadArgs args[LIFE_COUNT];
     pthread_t threads[LIFE_COUNT];
 
-    /* Create reader threads */
-
-    for (int i = 0; i < LIFE_COUNT; i++)
+    /* Initialize shared data. */
+    if (pthread_mutex_init(&shared.mutex, NULL) != 0) 
     {
-        int ret = pthread_create(&threads[i], NULL, reader_thread, &args[i]);
-
-        if (ret != 0)
-        {
-            fprintf(stderr, "pthread_create: %s\n", strerror(ret));
-            return 1;
-        }
+        fprintf(stderr, "Failed to initialize mutex\n");
+        return EXIT_FAILURE;
     }
 
-    /* Main thread prints the latest sensor data */
-
-    while (!stop_requested)
+    /* Install signal handlers. */
+    if (install_signal_handlers() == -1) 
     {
-        MemData mem;
-        CpuData cpu;
-        ProcData proc;
-
-        int ready = 0;
-        check_sensor_termination(&shared, threads);
-
-        pthread_mutex_lock(&shared.mutex);
-
-        if (shared.mem_valid && shared.cpu_valid && shared.proc_valid)
-        {
-            mem = shared.mem;
-            cpu = shared.cpu;
-            proc = shared.proc;
-
-            ready = 1;
-        }
-
-        pthread_mutex_unlock(&shared.mutex);
-
-        if (ready)
-            print_system_info(&mem, &cpu, &proc);
-
-        sleep(1);
+        pthread_mutex_destroy(&shared.mutex);
+        return EXIT_FAILURE;
     }
 
+    /* Start sensor processes. */
+    if (start_sensors() == -1) 
+    {
+        pthread_mutex_destroy(&shared.mutex);
+        return EXIT_FAILURE;
+    }
+
+    /* Start reader threads. */
+    if (start_reader_threads(&shared, args, threads) == -1) 
+    {
+        /* Partial thread-creation failure needs dedicated cleanup. */
+        return EXIT_FAILURE;
+    }
+
+    /* Monitor sensor data and recover failed sensors. */
+    monitor_loop(&shared, threads);
+
+    /* Shut down. */
     cleanup(threads, &shared);
 
     return 0;
