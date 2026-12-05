@@ -106,8 +106,6 @@ void* timer_thread_function(void* arg)
         }
 
         deadline = last_update;
-
-        deadline = last_update;
         deadline.tv_sec += delta_queue->delay_sec;
         pthread_cond_timedwait(&timer_cond, &job_queue_mutex, &deadline);
     }
@@ -159,28 +157,6 @@ void insert_delta_job(struct job* new_job)
     previous->next = new_job;
 }
 
-void advance_time(unsigned int elapsed_sec)
-{
-  struct job* expired_job;
-
-  pthread_mutex_lock(&job_queue_mutex);
-
-  while (delta_queue != NULL && elapsed_sec >= delta_queue->delay_sec)
-  {
-    elapsed_sec -= delta_queue->delay_sec;
-
-    expired_job = delta_queue;
-    delta_queue = delta_queue->next;
-
-    enqueue_ready_job(expired_job);
-  }
-
-  if(delta_queue != NULL)
-    delta_queue->delay_sec -= elapsed_sec;
-
-  pthread_mutex_unlock(&job_queue_mutex);
-}
-
 void print_ready_queue(void)
 {
   struct job* current = job_queue;
@@ -229,60 +205,48 @@ void process_job(struct job* b)
 
 /* Process queued jobs until the queue is empty.  */
 
-void* thread_function(void)
+void* thread_function(void* arg)
 {
-  while (1) {
     struct job* next_job;
 
-    /* Wait on the job queue semaphore.  If its value is positive,
-       indicating that the queue is not empty, decrement the count by
-       one.  If the queue is empty, block until a new job is enqueued.  */
-    sem_wait (&job_queue_count);
+    (void)arg;
 
-    /* Lock the mutex on the job queue.  */
-    pthread_mutex_lock (&job_queue_mutex);
-    /* Because of the semaphore, we know the queue is not empty.  Get
-       the next available job.  */
-    next_job = job_queue;
-    /* Remove this job from the list.  */
-    job_queue = job_queue->next;
-    /* Unlock the mutex on the job queue, since we're done with the
-       queue for now.  */
-    pthread_mutex_unlock (&job_queue_mutex);
+    while (1)
+    {
+        while (sem_wait(&job_queue_count) == -1)
+        {
+            if (errno != EINTR)
+                return NULL;
+        }
 
-    /* Carry out the work.  */
-    process_job (next_job);
-    /* Clean up.  */
-    free (next_job);
-  }
-  return NULL;
-}
+        pthread_mutex_lock(&job_queue_mutex);
 
-/* Add a new job to the front of the job queue.  */
+        if (shutdown && job_queue == NULL)
+        {
+            pthread_mutex_unlock(&job_queue_mutex);
+            break;
+        }
 
-void enqueue_job(/* Pass job-specific data here...  */)
-{
-  struct job* new_job;
+        next_job = job_queue;
 
-  /* Allocate a new job object.  */
-  new_job = (struct job*) malloc (sizeof (struct job));
-  /* Set the other fields of the job struct here...  */
-  new_job->job_id = id_count++;
-  new_job->job_runtime = 5;
+        if (next_job != NULL)
+        {
+            job_queue = next_job->next;
 
-  /* Lock the mutex on the job queue before accessing it.  */
-  pthread_mutex_lock (&job_queue_mutex);
-  /* Place the new job at the head of the queue.  */
-  new_job->next = job_queue;
-  job_queue = new_job;
+            if (job_queue == NULL)
+                job_queue_tail = NULL;
+        }
 
-  /* Post to the semaphore to indicate another job is available.  If
-     threads are blocked, waiting on the semaphore, one will become
-     unblocked so it can process the job.  */
-  sem_post (&job_queue_count);
+        pthread_mutex_unlock(&job_queue_mutex);
 
-  /* Unlock the job queue mutex.  */
-  pthread_mutex_unlock (&job_queue_mutex);
+        if (next_job != NULL)
+        {
+            process_job(next_job);
+            free(next_job);
+        }
+    }
+
+    return NULL;
 }
 
 void add_to_delta_queue(unsigned int delay_sec)
@@ -294,7 +258,7 @@ void add_to_delta_queue(unsigned int delay_sec)
     if (new_job == NULL)
         return;
 
-    new_job->job_runtime = 5;
+    new_job->job_runtime = delay_sec;
     new_job->delay_sec = delay_sec;
     new_job->next = NULL;
 
@@ -315,32 +279,71 @@ void add_to_delta_queue(unsigned int delay_sec)
     pthread_mutex_unlock(&job_queue_mutex);
 }
 
+void cleanup_queues(void)
+{
+    struct job* current;
+
+    while (delta_queue != NULL)
+    {
+        current = delta_queue;
+        delta_queue = delta_queue->next;
+        free(current);
+    }
+
+    while (job_queue != NULL)
+    {
+        current = job_queue;
+        job_queue = job_queue->next;
+        free(current);
+    }
+
+    job_queue_tail = NULL;
+}
+
 int main(void)
 {
-  pthread_t timer_thread;
+    pthread_t timer_thread;
+    pthread_t workers[2];
+    int i;
 
     initialize_job_queue();
 
     pthread_create(&timer_thread, NULL, timer_thread_function, NULL);
+
+    for (i = 0; i < 2; i++)
+      pthread_create(&workers[i], NULL, thread_function, NULL);
 
     add_to_delta_queue(3);
     add_to_delta_queue(1);
     add_to_delta_queue(2);
     add_to_delta_queue(1);
 
-    sleep(1);
+    sleep(5);
 
     pthread_mutex_lock(&job_queue_mutex);
 
-    print_delta_queue();
-    print_ready_queue();
-
     shutdown = 1;
+
     pthread_cond_signal(&timer_cond);
 
     pthread_mutex_unlock(&job_queue_mutex);
 
     pthread_join(timer_thread, NULL);
+
+    /* Wake workers so they can check the shutdown flag. */
+    for (i = 0; i < 2; i++)
+        sem_post(&job_queue_count);
+
+    for (i = 0; i < 2; i++)
+        pthread_join(workers[i], NULL);
+
+    pthread_mutex_lock(&job_queue_mutex);
+    cleanup_queues();
+    pthread_mutex_unlock(&job_queue_mutex);
+
+    sem_destroy(&job_queue_count);
+    pthread_cond_destroy(&timer_cond);
+    pthread_mutex_destroy(&job_queue_mutex);
 
     return 0;
 }
