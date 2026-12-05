@@ -1,35 +1,29 @@
 CC ?= gcc
 CFLAGS = -Wall -Wextra -Werror -g -Iinc
-LDLIBS = -lpthread -lrt
+LDLIBS = -lpthread -lrt -lm
 
 BIN_DIR = bin
 
-all: $(BIN_DIR)/cpu_sensor \
-     $(BIN_DIR)/mem_sensor \
-     $(BIN_DIR)/proc_sensor \
-     $(BIN_DIR)/sysmond
+all: $(BIN_DIR)/client\
+     $(BIN_DIR)/server
 
 $(BIN_DIR):
 	mkdir -p $@
 
-$(BIN_DIR)/cpu_sensor: src/cpu_sensor.o | $(BIN_DIR)
+$(BIN_DIR)/client: src/client.o | $(BIN_DIR)
 	$(CC) $^ $(LDLIBS) -o $@
-	rm -f src/cpu_sensor.o
+	rm -f src/client.o
 
-$(BIN_DIR)/mem_sensor: src/mem_sensor.o | $(BIN_DIR)
+$(BIN_DIR)/server: src/server.o | $(BIN_DIR)
 	$(CC) $^ $(LDLIBS) -o $@
-	rm -f src/mem_sensor.o
+	rm -f src/server.o
 
-$(BIN_DIR)/proc_sensor: src/proc_sensor.o | $(BIN_DIR)
-	$(CC) $^ $(LDLIBS) -o $@
-	rm -f src/proc_sensor.o
-
-$(BIN_DIR)/sysmond: src/sysmond.o \
-                    $(BIN_DIR)/cpu_sensor \
-                    $(BIN_DIR)/mem_sensor \
-                    $(BIN_DIR)/proc_sensor | $(BIN_DIR)
-	$(CC) src/sysmond.o $(LDLIBS) -o $@
-	rm -f src/sysmond.o
+# $(BIN_DIR)/sysmond: src/sysmond.o \
+#                     $(BIN_DIR)/cpu_sensor \
+#                     $(BIN_DIR)/mem_sensor \
+#                     $(BIN_DIR)/proc_sensor | $(BIN_DIR)
+# 	$(CC) src/sysmond.o $(LDLIBS) -o $@
+# 	rm -f src/sysmond.o
 
 src/%.o: src/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
