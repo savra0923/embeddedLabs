@@ -4,26 +4,14 @@ LDLIBS = -lpthread -lrt -lm
 
 BIN_DIR = bin
 
-all: $(BIN_DIR)/client\
-     $(BIN_DIR)/server
+all: $(BIN_DIR)/job-queue3
 
 $(BIN_DIR):
 	mkdir -p $@
 
-$(BIN_DIR)/client: src/client.o | $(BIN_DIR)
+$(BIN_DIR)/job-queue3: src/job-queue3.o | $(BIN_DIR)
 	$(CC) $^ $(LDLIBS) -o $@
-	rm -f src/client.o
-
-$(BIN_DIR)/server: src/server.o | $(BIN_DIR)
-	$(CC) $^ $(LDLIBS) -o $@
-	rm -f src/server.o
-
-# $(BIN_DIR)/sysmond: src/sysmond.o \
-#                     $(BIN_DIR)/cpu_sensor \
-#                     $(BIN_DIR)/mem_sensor \
-#                     $(BIN_DIR)/proc_sensor | $(BIN_DIR)
-# 	$(CC) src/sysmond.o $(LDLIBS) -o $@
-# 	rm -f src/sysmond.o
+	rm -f src/job-queue3.o
 
 src/%.o: src/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
