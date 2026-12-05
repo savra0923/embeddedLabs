@@ -15,9 +15,50 @@
 #define MAX_EVENTS 10
 #define BUFFER_SIZE 1024
 
-int server (int client_socket)
+typedef struct
 {
+    int fd;
+    char username[BUFFER_SIZE];
+} Client;
 
+void remove_client(Client clients[], int epoll_fd, int fd)
+{
+    epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+    close(fd);
+
+    for(int i = 0; i < MAX_CLIENTS; i++)
+    {
+        if(clients[i].fd == fd)
+        {
+            clients[i].fd = -1;
+            clients[i].username[0] = '\0';
+            break;
+        }
+    }
+
+    printf("Removed disconnected client: fd=%d\n", fd);
+}
+
+void broadcast_message(Client clients[], int sender_fd, char *buffer, ssize_t bytes_read, int epoll_fd)
+{
+    for(int i = 0; i < MAX_CLIENTS; i++)
+    {
+        if(clients[i].fd != -1 && clients[i].fd != sender_fd)
+        {
+            if(write(clients[i].fd, buffer, bytes_read) == -1)
+            {
+                if(errno == EPIPE)
+                {
+                    int fd = clients[i].fd;
+                    remove_client(clients, epoll_fd, fd);
+                }
+                else
+                {
+                    perror("write to client");
+                }
+            }
+        }
+    }
 }
 
 int main (void)
@@ -27,10 +68,15 @@ int main (void)
     int epoll_fd;
     struct epoll_event event;
     struct epoll_event events[MAX_EVENTS];
-    int clients[MAX_CLIENTS];
+    Client clients[MAX_CLIENTS];
+
+    signal(SIGPIPE, SIG_IGN);
 
     for(int i = 0; i < MAX_CLIENTS; i++)
-        clients[i] = -1;
+    {
+        clients[i].fd = -1;
+        clients[i].username[0] = '\0';
+    }
 
     socket_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if(socket_fd == -1) 
@@ -114,7 +160,7 @@ int main (void)
 
                 /* Find an available slot */
                 for(i = 0; i < MAX_CLIENTS; i++)
-                    if(clients[i] == -1)
+                    if(clients[i].fd == -1)
                         break;
 
                 if(i == MAX_CLIENTS)
@@ -124,7 +170,8 @@ int main (void)
                     continue;
                 }
 
-                clients[i] = client_fd;
+                clients[i].fd = client_fd;
+                clients[i].username[0] = '\0';
 
                 /* Register client socket with epoll */
                 event.events = EPOLLIN;
@@ -134,7 +181,7 @@ int main (void)
                 {
                     perror("epoll_ctl client");
                     close(client_fd);
-                    clients[i] = -1;
+                    clients[i].fd = -1;
                     continue;
                 }
 
@@ -146,7 +193,7 @@ int main (void)
                 ssize_t bytes_read;
 
                 bytes_read = read(fd, buffer, sizeof(buffer) - 1);
-
+            
                 if(bytes_read == -1)
                 {
                     perror("read");
@@ -154,15 +201,14 @@ int main (void)
                 else if(bytes_read == 0)
                 {
                     printf("Client disconnected: fd=%d\n", fd);
-
-                    epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, NULL);
-                    close(fd);
+                    remove_client(clients, epoll_fd, fd);
 
                     for(int j = 0; j < MAX_CLIENTS; j++)
                     {
-                        if(clients[j] == fd)
+                        if(clients[j].fd == fd)
                         {
-                            clients[j] = -1;
+                            clients[j].fd = -1;
+                            clients[j].username[0] = '\0';
                             break;
                         }
                     }
@@ -170,7 +216,34 @@ int main (void)
                 else
                 {
                     buffer[bytes_read] = '\0';
-                    printf("Client %d: %s", fd, buffer);
+
+                    int client_index = -1;
+
+                    for(int j = 0; j < MAX_CLIENTS; j++)
+                    {
+                        if(clients[j].fd == fd)
+                        {
+                            client_index = j;
+                            break;
+                        }
+                    }
+
+                    if(client_index == -1)
+                        continue;
+
+                    /* First message is the username */
+                    if(clients[client_index].username[0] == '\0')
+                    {
+                        buffer[strcspn(buffer, "\r\n")] = '\0';
+                        strncpy(clients[client_index].username,buffer, BUFFER_SIZE - 1);
+                        printf("Client registered: %s\n", clients[client_index].username);
+
+                        continue;
+                    }
+
+                    printf("Client %s: %s", clients[client_index].username, buffer);
+
+                    broadcast_message(clients, fd, buffer, bytes_read, epoll_fd);
                 }
             }
         }
