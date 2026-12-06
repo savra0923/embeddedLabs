@@ -7,8 +7,9 @@
 #include <unistd.h>
 #include <signal.h>
 #include <string.h>
+#include <stdatomic.h>
 
-#define WORKER_COUNT 2
+#define WORKER_COUNT 4
 
 struct job {
   /* Link field for linked list.  */
@@ -19,6 +20,8 @@ struct job {
   int job_runtime;
 
   unsigned int delay_ms;
+  struct timespec due_time;
+  atomic_int run_count;
 };
 
 /* A linked list of pending jobs.  */
@@ -50,6 +53,18 @@ struct job* create_test_job(int id, unsigned int delay_ms)
     new_job->job_id = id;
     new_job->job_runtime = 1;
     new_job->delay_ms = delay_ms;
+
+    atomic_init(&new_job->run_count, 0);
+
+    clock_gettime(CLOCK_MONOTONIC, &new_job->due_time);
+    new_job->due_time.tv_sec += delay_ms / 1000;
+    new_job->due_time.tv_nsec += (delay_ms % 1000) * 1000000;
+
+    if (new_job->due_time.tv_nsec >= 1000000000)
+    {
+        new_job->due_time.tv_sec++;
+        new_job->due_time.tv_nsec -= 1000000000;
+    }
 
     return new_job;
 }
@@ -376,6 +391,23 @@ void* thread_function(void* arg)
 
         if (next_job != NULL)
         {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+
+            int runs = atomic_fetch_add(&next_job->run_count, 1) + 1;
+
+            int early = (now.tv_sec < next_job->due_time.tv_sec) ||
+                        (now.tv_sec == next_job->due_time.tv_sec &&
+                        now.tv_nsec < next_job->due_time.tv_nsec);
+
+            printf("Job %d: runs=%d, %s\n",
+                  next_job->job_id,
+                  runs,
+                  early ? "EARLY - FAIL" : "ON TIME");
+
+            if (runs != 1 || early)
+                printf("TEST FAILED for job %d\n", next_job->job_id);
+
             process_job(next_job);
             free(next_job);
 
@@ -413,6 +445,8 @@ int add_to_delta_queue(unsigned int delay_ms)
     new_job->delay_ms = delay_ms;
     new_job->next = NULL;
 
+    atomic_init(&new_job->run_count, 0);
+
     pthread_mutex_lock(&job_queue_mutex);
 
     if (shutdown)
@@ -425,6 +459,16 @@ int add_to_delta_queue(unsigned int delay_ms)
     update_time_locked();
 
     new_job->job_id = id_count++;
+
+    clock_gettime(CLOCK_MONOTONIC, &new_job->due_time);
+    new_job->due_time.tv_sec += delay_ms / 1000;
+    new_job->due_time.tv_nsec += (delay_ms % 1000) * 1000000L;
+
+    if (new_job->due_time.tv_nsec >= 1000000000L)
+    {
+        new_job->due_time.tv_sec++;
+        new_job->due_time.tv_nsec -= 1000000000L;
+    }
 
     insert_delta_job(new_job);
     pending_jobs++;
@@ -509,6 +553,9 @@ int main(void)
         workers_created++;
     }
 
+    printf("Workers started. Waiting 2 seconds before submitting jobs...\n");
+    sleep(2);
+
     rc = pthread_create(&signal_thread, NULL, signal_thread_function, &signal_set);
     if (rc != 0)
     {
@@ -518,17 +565,13 @@ int main(void)
 
     signal_created = 1;
 
-    if (add_to_delta_queue(3000) != 0)
-        fprintf(stderr, "Failed to submit job\n");
+    add_to_delta_queue(10000);
+    add_to_delta_queue(12000);
+    add_to_delta_queue(15000);
 
-    if (add_to_delta_queue(1000) != 0)
-        fprintf(stderr, "Failed to submit job\n");
-
-    if (add_to_delta_queue(2000) != 0)
-        fprintf(stderr, "Failed to submit job\n");
-
-    if (add_to_delta_queue(1000) != 0)
-        fprintf(stderr, "Failed to submit job\n");
+    pthread_mutex_lock(&job_queue_mutex);
+    print_delta_queue();
+    pthread_mutex_unlock(&job_queue_mutex);
 
     pthread_mutex_lock(&job_queue_mutex);
     producer_done = 1;
