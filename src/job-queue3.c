@@ -5,6 +5,10 @@
 #include <time.h>
 #include <errno.h>
 #include <unistd.h>
+#include <signal.h>
+#include <string.h>
+
+#define WORKER_COUNT 2
 
 struct job {
   /* Link field for linked list.  */
@@ -14,7 +18,7 @@ struct job {
   int job_id;
   int job_runtime;
 
-  unsigned int delay_sec;
+  unsigned int delay_ms;
 };
 
 /* A linked list of pending jobs.  */
@@ -25,6 +29,8 @@ struct timespec last_update;
 
 static int shutdown = 0;
 static int id_count = 0;
+static int producer_done = 0;
+static unsigned int pending_jobs = 0;
 
 /* A mutex protecting job_queue.  */
 pthread_mutex_t job_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -33,16 +39,90 @@ pthread_cond_t timer_cond;
 /* A semaphore counting the number of jobs in the queue.  */
 sem_t job_queue_count;
 
-unsigned int get_elapsed_sec(struct timespec start, struct timespec end)
+struct job* create_test_job(int id, unsigned int delay_ms)
 {
-    time_t elapsed;
+    struct job* new_job = malloc(sizeof(struct job));
 
-    elapsed = end.tv_sec - start.tv_sec;
+    if (new_job == NULL)
+        return NULL;
 
-    if (end.tv_nsec < start.tv_nsec && elapsed > 0)
-        elapsed--;
+    new_job->next = NULL;
+    new_job->job_id = id;
+    new_job->job_runtime = 1;
+    new_job->delay_ms = delay_ms;
 
-    return (unsigned int)elapsed;
+    return new_job;
+}
+
+void request_shutdown(void)
+{
+    int i;
+
+    pthread_mutex_lock(&job_queue_mutex);
+    shutdown = 1;
+    pthread_cond_signal(&timer_cond);
+    pthread_mutex_unlock(&job_queue_mutex);
+
+    for (i = 0; i < WORKER_COUNT; i++)
+        sem_post(&job_queue_count);
+}
+
+void* signal_thread_function(void* arg)
+{
+    sigset_t* signal_set = arg;
+    struct timespec timeout = {0, 100000000};
+    int signal_number;
+
+    while (1)
+    {
+        signal_number = sigtimedwait(signal_set, NULL, &timeout);
+
+        if (signal_number == SIGINT || signal_number == SIGTERM)
+        {
+            printf("\nReceived signal %d. Shutting down...\n", signal_number);
+            request_shutdown();
+            return NULL;
+        }
+
+        if (signal_number == -1 && errno != EAGAIN && errno != EINTR)
+        {
+            perror("sigtimedwait");
+            request_shutdown();
+            return NULL;
+        }
+
+        pthread_mutex_lock(&job_queue_mutex);
+
+        if (shutdown)
+        {
+            pthread_mutex_unlock(&job_queue_mutex);
+            return NULL;
+        }
+
+        pthread_mutex_unlock(&job_queue_mutex);
+    }
+}
+
+unsigned int get_elapsed_ms(struct timespec start, struct timespec end)
+{
+    time_t elapsed_sec;
+    unsigned int elapsed_ms;
+
+    elapsed_sec = end.tv_sec - start.tv_sec;
+
+    if (end.tv_nsec < start.tv_nsec)
+    {
+        elapsed_sec--;
+        elapsed_ms = (unsigned int)
+            ((1000000000 + end.tv_nsec - start.tv_nsec) / 1000000);
+    }
+    else
+    {
+        elapsed_ms = (unsigned int)
+            ((end.tv_nsec - start.tv_nsec) / 1000000);
+    }
+
+    return (unsigned int)elapsed_sec * 1000 + elapsed_ms;
 }
 
 void enqueue_ready_job(struct job* new_job)
@@ -59,29 +139,39 @@ void enqueue_ready_job(struct job* new_job)
   sem_post(&job_queue_count);
 }
 
-void update_time_locked(void)
+void advance_delta_queue_locked(unsigned int elapsed_ms)
 {
-    struct timespec now;
-    unsigned int elapsed;
-
-    clock_gettime(CLOCK_MONOTONIC, &now);
-
-    elapsed = get_elapsed_sec(last_update, now);
-
-    last_update.tv_sec += elapsed;
-
-    while (delta_queue != NULL && elapsed >= delta_queue->delay_sec)
-    {
+    while (delta_queue != NULL &&
+           elapsed_ms >= delta_queue->delay_ms) {
         struct job* expired_job = delta_queue;
 
-        elapsed -= expired_job->delay_sec;
+        elapsed_ms -= expired_job->delay_ms;
         delta_queue = expired_job->next;
 
         enqueue_ready_job(expired_job);
     }
 
     if (delta_queue != NULL)
-        delta_queue->delay_sec -= elapsed;
+        delta_queue->delay_ms -= elapsed_ms;
+}
+
+void update_time_locked(void)
+{
+    struct timespec now;
+    unsigned int elapsed;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    elapsed = get_elapsed_ms(last_update, now);
+
+    last_update.tv_sec += elapsed / 1000;
+    last_update.tv_nsec += (elapsed % 1000) * 1000000L;
+
+    if (last_update.tv_nsec >= 1000000000L) {
+        last_update.tv_sec++;
+        last_update.tv_nsec -= 1000000000L;
+    }
+
+    advance_delta_queue_locked(elapsed);
 }
 
 void* timer_thread_function(void* arg)
@@ -101,13 +191,36 @@ void* timer_thread_function(void* arg)
 
         if (delta_queue == NULL)
         {
-          pthread_cond_wait(&timer_cond, &job_queue_mutex);
+          int rc = pthread_cond_wait(&timer_cond, &job_queue_mutex);
+
+          if (rc != 0)
+          {
+              fprintf(stderr, "pthread_cond_wait: %s\n", strerror(rc));
+              shutdown = 1;
+              break;
+          }
           continue;
         }
 
         deadline = last_update;
-        deadline.tv_sec += delta_queue->delay_sec;
-        pthread_cond_timedwait(&timer_cond, &job_queue_mutex, &deadline);
+
+        deadline.tv_sec += delta_queue->delay_ms / 1000;
+        deadline.tv_nsec += (delta_queue->delay_ms % 1000) * 1000000L;
+
+        if (deadline.tv_nsec >= 1000000000L)
+        {
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000000000L;
+        }
+      
+        int rc = pthread_cond_timedwait(&timer_cond, &job_queue_mutex, &deadline);
+
+        if (rc != 0 && rc != ETIMEDOUT)
+        {
+            fprintf(stderr, "pthread_cond_timedwait: %s\n", strerror(rc));
+            shutdown = 1;
+            break;
+        }
     }
 
     pthread_mutex_unlock(&job_queue_mutex);
@@ -115,20 +228,55 @@ void* timer_thread_function(void* arg)
     return NULL;
 }
 
-void initialize_job_queue(void)
+int initialize_job_queue(void)
 {
-  job_queue = NULL;
-  delta_queue = NULL;
-  job_queue_tail = NULL;
+    pthread_condattr_t attr;
+    int rc;
 
-  sem_init(&job_queue_count, 0, 0);
-  clock_gettime(CLOCK_MONOTONIC, &last_update);
-  pthread_condattr_t attr;
+    job_queue = NULL;
+    delta_queue = NULL;
+    job_queue_tail = NULL;
 
-  pthread_condattr_init(&attr);
-  pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
-  pthread_cond_init(&timer_cond, &attr);
-  pthread_condattr_destroy(&attr);
+    if (clock_gettime(CLOCK_MONOTONIC, &last_update) == -1)
+    {
+        perror("clock_gettime");
+        return -1;
+    }
+
+    if (sem_init(&job_queue_count, 0, 0) == -1)
+    {
+        perror("sem_init");
+        return -1;
+    }
+
+    rc = pthread_condattr_init(&attr);
+    if (rc != 0)
+    {
+        fprintf(stderr, "pthread_condattr_init: %s\n", strerror(rc));
+        sem_destroy(&job_queue_count);
+        return -1;
+    }
+
+    rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (rc != 0)
+    {
+        fprintf(stderr, "pthread_condattr_setclock: %s\n", strerror(rc));
+        pthread_condattr_destroy(&attr);
+        sem_destroy(&job_queue_count);
+        return -1;
+    }
+
+    rc = pthread_cond_init(&timer_cond, &attr);
+    pthread_condattr_destroy(&attr);
+
+    if (rc != 0)
+    {
+        fprintf(stderr, "pthread_cond_init: %s\n", strerror(rc));
+        sem_destroy(&job_queue_count);
+        return -1;
+    }
+
+    return 0;
 }
 
 void insert_delta_job(struct job* new_job)
@@ -136,20 +284,20 @@ void insert_delta_job(struct job* new_job)
   struct job* current = delta_queue;
   struct job* previous = NULL;
 
-  unsigned int remaining = new_job->delay_sec;
+  unsigned int remaining = new_job->delay_ms;
 
-  while(current != NULL && remaining >= current->delay_sec)
+  while(current != NULL && remaining >= current->delay_ms)
   {
-    remaining -= current->delay_sec;
+    remaining -= current->delay_ms;
     previous = current;
     current = current->next;
   }
 
-  new_job->delay_sec = remaining;
+  new_job->delay_ms = remaining;
   new_job->next = current;
 
   if(current != NULL)
-    current->delay_sec -= remaining;
+    current->delay_ms -= remaining;
 
   if(previous == NULL)
     delta_queue = new_job;
@@ -180,7 +328,7 @@ void print_delta_queue(void)
 
   while (current != NULL)
   {
-    printf("J%d(%u seconds) -> ", current->job_id, current->delay_sec);
+    printf("J%d(%u ms) -> ", current->job_id, current->delay_ms);
     current = current->next;
   }
 
@@ -189,21 +337,8 @@ void print_delta_queue(void)
 
 void process_job(struct job* b)
 {
-  printf ("Processing job %d for %d seconds\n", b->job_id, b->job_runtime);
+  printf ("Processing job %d for %d ms\n", b->job_id, b->job_runtime);
 }
-
-/* Perform one-time initialization of the job queue.  */
-
-// void initialize_job_queue()
-// {
-//   /* The queue is initially empty.  */
-//   job_queue = NULL;
-//   /* Initialize the semaphore which counts jobs in the queue.  Its
-//      initial value should be zero.  */
-//   sem_init(&job_queue_count, 0, 0);
-// }
-
-/* Process queued jobs until the queue is empty.  */
 
 void* thread_function(void* arg)
 {
@@ -243,40 +378,64 @@ void* thread_function(void* arg)
         {
             process_job(next_job);
             free(next_job);
+
+            pthread_mutex_lock(&job_queue_mutex);
+
+            pending_jobs--;
+
+            if (producer_done && pending_jobs == 0)
+            {
+                shutdown = 1;
+                pthread_cond_signal(&timer_cond);
+
+                for (int i = 0; i < WORKER_COUNT; i++)
+                    sem_post(&job_queue_count);
+            }
+
+            pthread_mutex_unlock(&job_queue_mutex);
         }
     }
 
     return NULL;
 }
 
-void add_to_delta_queue(unsigned int delay_sec)
+int add_to_delta_queue(unsigned int delay_ms)
 {
-    struct job* new_job;
-
-    new_job = malloc(sizeof(struct job));
+    struct job* new_job = malloc(sizeof(struct job));
 
     if (new_job == NULL)
-        return;
+    {
+        perror("malloc");
+        return -1;
+    }
 
-    new_job->job_runtime = delay_sec;
-    new_job->delay_sec = delay_sec;
+    new_job->job_runtime = 1;
+    new_job->delay_ms = delay_ms;
     new_job->next = NULL;
 
     pthread_mutex_lock(&job_queue_mutex);
 
-    if (!shutdown)
+    if (shutdown)
     {
-        update_time_locked();
-
-        new_job->job_id = id_count++;
-
-        insert_delta_job(new_job);
-        pthread_cond_signal(&timer_cond);
-    }
-    else
+        pthread_mutex_unlock(&job_queue_mutex);
         free(new_job);
+        return -1;
+    }
+
+    update_time_locked();
+
+    new_job->job_id = id_count++;
+
+    insert_delta_job(new_job);
+    pending_jobs++;
+
+    print_delta_queue();
+
+    pthread_cond_signal(&timer_cond);
 
     pthread_mutex_unlock(&job_queue_mutex);
+
+    return 0;
 }
 
 void cleanup_queues(void)
@@ -300,41 +459,136 @@ void cleanup_queues(void)
     job_queue_tail = NULL;
 }
 
+
 int main(void)
 {
     pthread_t timer_thread;
-    pthread_t workers[2];
+    pthread_t signal_thread;
+    pthread_t workers[WORKER_COUNT];
+
+    sigset_t signal_set;
     int i;
+    int rc;
+    int workers_created = 0;
+    int timer_created = 0;
+    int signal_created = 0;
 
-    initialize_job_queue();
+    sigemptyset(&signal_set);
+    sigaddset(&signal_set, SIGINT);
+    sigaddset(&signal_set, SIGTERM);
 
-    pthread_create(&timer_thread, NULL, timer_thread_function, NULL);
+    rc = pthread_sigmask(SIG_BLOCK, &signal_set, NULL);
+    if (rc != 0)
+    {
+        fprintf(stderr, "pthread_sigmask: %s\n", strerror(rc));
+        return EXIT_FAILURE;
+    }
 
-    for (i = 0; i < 2; i++)
-      pthread_create(&workers[i], NULL, thread_function, NULL);
+    if (initialize_job_queue() != 0)
+        return EXIT_FAILURE;
 
-    add_to_delta_queue(3);
-    add_to_delta_queue(1);
-    add_to_delta_queue(2);
-    add_to_delta_queue(1);
+    rc = pthread_create(&timer_thread, NULL, timer_thread_function, NULL);
+    if (rc != 0)
+    {
+        fprintf(stderr, "Timer thread creation failed: %s\n", strerror(rc));
+        goto startup_failure;
+    }
 
-    sleep(5);
+    timer_created = 1;
+
+    for (i = 0; i < WORKER_COUNT; i++)
+    {
+        rc = pthread_create(&workers[i], NULL, thread_function, NULL);
+
+        if (rc != 0)
+        {
+            fprintf(stderr, "Worker thread creation failed: %s\n", strerror(rc));
+            goto startup_failure;
+        }
+
+        workers_created++;
+    }
+
+    rc = pthread_create(&signal_thread, NULL, signal_thread_function, &signal_set);
+    if (rc != 0)
+    {
+        fprintf(stderr, "Signal thread creation failed: %s\n", strerror(rc));
+        goto startup_failure;
+    }
+
+    signal_created = 1;
+
+    if (add_to_delta_queue(3000) != 0)
+        fprintf(stderr, "Failed to submit job\n");
+
+    if (add_to_delta_queue(1000) != 0)
+        fprintf(stderr, "Failed to submit job\n");
+
+    if (add_to_delta_queue(2000) != 0)
+        fprintf(stderr, "Failed to submit job\n");
+
+    if (add_to_delta_queue(1000) != 0)
+        fprintf(stderr, "Failed to submit job\n");
 
     pthread_mutex_lock(&job_queue_mutex);
+    producer_done = 1;
 
-    shutdown = 1;
+    if (pending_jobs == 0)
+    {
+        shutdown = 1;
+        pthread_cond_signal(&timer_cond);
 
-    pthread_cond_signal(&timer_cond);
+        for (i = 0; i < WORKER_COUNT; i++)
+            sem_post(&job_queue_count);
+    }
 
     pthread_mutex_unlock(&job_queue_mutex);
 
-    pthread_join(timer_thread, NULL);
+    rc = pthread_join(signal_thread, NULL);
+    if (rc != 0)
+        fprintf(stderr, "Signal thread join failed: %s\n", strerror(rc));
 
-    /* Wake workers so they can check the shutdown flag. */
-    for (i = 0; i < 2; i++)
+    rc = pthread_join(timer_thread, NULL);
+    if (rc != 0)
+        fprintf(stderr, "Timer thread join failed: %s\n", strerror(rc));
+
+    for (i = 0; i < workers_created; i++)
+    {
+        rc = pthread_join(workers[i], NULL);
+        if (rc != 0)
+            fprintf(stderr, "Worker thread join failed: %s\n", strerror(rc));
+    }
+
+    pthread_mutex_lock(&job_queue_mutex);
+    cleanup_queues();
+    pthread_mutex_unlock(&job_queue_mutex);
+
+    sem_destroy(&job_queue_count);
+    pthread_cond_destroy(&timer_cond);
+    pthread_mutex_destroy(&job_queue_mutex);
+
+    return EXIT_SUCCESS;
+
+startup_failure:
+
+    pthread_mutex_lock(&job_queue_mutex);
+    shutdown = 1;
+
+    if (timer_created)
+        pthread_cond_signal(&timer_cond);
+
+    pthread_mutex_unlock(&job_queue_mutex);
+
+    for (i = 0; i < workers_created; i++)
         sem_post(&job_queue_count);
 
-    for (i = 0; i < 2; i++)
+    if (signal_created)
+        pthread_join(signal_thread, NULL);
+
+    if (timer_created)
+        pthread_join(timer_thread, NULL);
+
+    for (i = 0; i < workers_created; i++)
         pthread_join(workers[i], NULL);
 
     pthread_mutex_lock(&job_queue_mutex);
@@ -345,5 +599,5 @@ int main(void)
     pthread_cond_destroy(&timer_cond);
     pthread_mutex_destroy(&job_queue_mutex);
 
-    return 0;
+    return EXIT_FAILURE;
 }
