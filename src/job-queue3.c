@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,8 +15,12 @@
 struct job {
     struct job *next;
     int job_id;
+    unsigned int requested_delay_ms;
     unsigned int delay_ms; /* Relative delay to the preceding delta-queue entry. */
-    struct timespec due_time; /* Used only to report whether execution was early. */
+    unsigned int runtime_ms; /* Optional simulated work duration; zero by default. */
+    struct timespec submitted_at;
+    struct timespec due_time;
+    atomic_uint run_count;
 };
 
 static struct job *ready_head;
@@ -25,12 +30,14 @@ static pthread_mutex_t queue_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ready_cond;
 static pthread_cond_t timer_cond;
 static struct timespec last_update;
+static struct timespec report_start;
 static int stopping;
 static int producer_done;
 static unsigned int pending_jobs;
 static int next_job_id;
 static unsigned int completed_jobs;
 static unsigned int early_jobs;
+static unsigned int active_jobs;
 static int quiet_workers;
 
 static int timespec_compare(struct timespec a, struct timespec b)
@@ -40,6 +47,13 @@ static int timespec_compare(struct timespec a, struct timespec b)
     if (a.tv_nsec != b.tv_nsec)
         return a.tv_nsec < b.tv_nsec ? -1 : 1;
     return 0;
+}
+
+static int64_t timespec_ms(struct timespec value)
+{
+    int64_t value_ms = (int64_t)value.tv_sec * 1000 + value.tv_nsec / 1000000;
+    int64_t start_ms = (int64_t)report_start.tv_sec * 1000 + report_start.tv_nsec / 1000000;
+    return value_ms - start_ms;
 }
 
 /* Return elapsed whole milliseconds, retaining the sub-millisecond remainder
@@ -157,6 +171,7 @@ static void *worker_thread(void *unused)
     for (;;) {
         struct job *job;
         struct timespec now;
+        unsigned int runs;
         pthread_mutex_lock(&queue_mutex);
         while (ready_head == NULL && !stopping)
             pthread_cond_wait(&ready_cond, &queue_mutex);
@@ -168,22 +183,41 @@ static void *worker_thread(void *unused)
         ready_head = job->next;
         if (ready_head == NULL)
             ready_tail = NULL;
+        active_jobs++;
+        pthread_cond_broadcast(&ready_cond);
         pthread_mutex_unlock(&queue_mutex);
 
         (void)clock_gettime(CLOCK_MONOTONIC, &now);
+        runs = atomic_fetch_add(&job->run_count, 1) + 1;
         pthread_mutex_lock(&queue_mutex);
-        if (timespec_compare(now, job->due_time) < 0)
+        if (timespec_compare(now, job->due_time) < 0 || runs != 1)
             early_jobs++;
         completed_jobs++;
         pthread_mutex_unlock(&queue_mutex);
         if (!quiet_workers) {
-            printf("Job %d: %s\n", job->job_id,
-                   timespec_compare(now, job->due_time) < 0 ? "EARLY - FAIL" : "ON TIME");
-            printf("Processing job %d\n", job->job_id);
+            printf("Job %d submitted=%lldms delay=%ums due=%lldms started=%lldms "
+                   "lateness=%lldms runs=%u %s\n",
+                   job->job_id,
+                   (long long)timespec_ms(job->submitted_at), job->requested_delay_ms,
+                   (long long)timespec_ms(job->due_time),
+                   (long long)timespec_ms(now),
+                   (long long)(timespec_ms(now) - timespec_ms(job->due_time)),
+                   runs,
+                   (timespec_compare(now, job->due_time) < 0 || runs != 1)
+                       ? "FAIL" : "PASS");
+        }
+        if (job->runtime_ms != 0) {
+            struct timespec work = {
+                (time_t)(job->runtime_ms / 1000),
+                (long)(job->runtime_ms % 1000) * 1000000L
+            };
+            while (nanosleep(&work, &work) == -1 && errno == EINTR)
+                ;
         }
         free(job);
 
         pthread_mutex_lock(&queue_mutex);
+        active_jobs--;
         pending_jobs--;
         if (producer_done && pending_jobs == 0) {
             stopping = 1;
@@ -240,6 +274,8 @@ static int submit_job(unsigned int delay_ms)
         return -1;
     job->next = NULL;
     job->delay_ms = delay_ms;
+    job->requested_delay_ms = delay_ms;
+    atomic_init(&job->run_count, 0);
     pthread_mutex_lock(&queue_mutex);
     if (stopping) {
         pthread_mutex_unlock(&queue_mutex);
@@ -250,6 +286,7 @@ static int submit_job(unsigned int delay_ms)
     (void)clock_gettime(CLOCK_MONOTONIC, &now);
     /* Start this job's delay at its insertion instant. */
     last_update = now;
+    job->submitted_at = now;
     job->due_time = now;
     job->due_time.tv_sec += (time_t)(delay_ms / 1000);
     job->due_time.tv_nsec += (long)(delay_ms % 1000) * 1000000L;
@@ -294,6 +331,7 @@ int main(void)
     int rc;
     int i;
 
+    (void)clock_gettime(CLOCK_MONOTONIC, &report_start);
     sigemptyset(&signals);
     sigaddset(&signals, SIGINT);
     sigaddset(&signals, SIGTERM);
